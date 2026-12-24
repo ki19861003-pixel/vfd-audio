@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, user-scalable=no">
+<title>VFD Analyzer</title>
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="VFD Audio">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#070a0f">
+<link rel="apple-touch-icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 180 180'%3E%3Crect width='180' height='180' rx='36' fill='%23070a0f'/%3E%3Crect x='22' y='105' width='18' height='45' rx='3' fill='%2338f8ff'/%3E%3Crect x='48' y='75' width='18' height='75' rx='3' fill='%2338f8ff'/%3E%3Crect x='74' y='52' width='18' height='98' rx='3' fill='%2338f8ff'/%3E%3Crect x='100' y='86' width='18' height='64' rx='3' fill='%23ff9e2c'/%3E%3Crect x='126' y='64' width='18' height='86' rx='3' fill='%23ff9e2c'/%3E%3Crect x='146' y='32' width='12' height='10' rx='2' fill='%23ff5a36'/%3E%3C/svg%3E">
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; user-select: none; }
+  html, body {
+    margin: 0;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+    width: 100%; height: 100%;
+    background: #070a0f;
+    color: #9fb4c7;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  .bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 14px;
+    background: #0c1118;
+    border-bottom: 1px solid #1d2938;
+  }
+  .group { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  button, label {
+    background: #131c27;
+    color: #d7e8f7;
+    border: 1px solid #2b3d52;
+    border-radius: 6px;
+    padding: 6px 10px;
+    font-size: 12px;
+    font-family: inherit;
+    cursor: pointer;
+  }
+  button.active { border-color: #38f8ff; color: #38f8ff; box-shadow: 0 0 8px rgba(56,248,255,.25); }
+  label { display: inline-flex; align-items: center; gap: 6px; }
+  input[type="range"] { width: 76px; accent-color: #ff9e2c; }
+  .stage {
+    flex: 1;
+    position: relative;
+    background: radial-gradient(circle at 50% 45%, #111b29 0%, #06090e 85%);
+    padding: 12px;
+    display: flex;
+  }
+  canvas {
+    width: 100%;
+    height: 100%;
+    border-radius: 10px;
+    border: 2px solid #1c2734;
+    box-shadow: inset 0 0 40px rgba(0,0,0,.85);
+  }
+  .status { font-size: 11px; color: #7c95ad; padding-left: 4px; }
+</style>
+</head>
+<body>
+  <div class="bar">
+    <div class="group">
+      <button id="btnMic" class="active">MIC START</button>
+      <button id="btnDemo">DEMO MODE</button>
+      <span class="status" id="status">READY</span>
+    </div>
+    <div class="group">
+      <button id="btnTheme" data-theme="0">CYAN / AMBER</button>
+      <button id="btnPeak" class="active">PEAK HOLD</button>
+      <label>GAIN <input id="gain" type="range" min="0.5" max="3.5" step="0.1" value="1.6"></label>
+    </div>
+  </div>
+  <div class="stage">
+    <canvas id="vfd"></canvas>
+  </div>
+
+<script>
+const canvas = document.getElementById('vfd');
+const ctx = canvas.getContext('2d');
+const btnMic = document.getElementById('btnMic');
+const btnDemo = document.getElementById('btnDemo');
+const btnTheme = document.getElementById('btnTheme');
+const btnPeak = document.getElementById('btnPeak');
+const gainInput = document.getElementById('gain');
+const statusEl = document.getElementById('status');
+
+const THEMES = [
+  { name: 'CYAN / AMBER', low: '#38f8ff', mid: '#ff9e2c', high: '#ff4d36', ghost: 'rgba(56,248,255,0.06)' },
+  { name: 'ALL AMBER',    low: '#ff9e2c', mid: '#ff7b1c', high: '#ff3b1f', ghost: 'rgba(255,158,44,0.06)' },
+  { name: 'ALL GREEN',    low: '#3dff9e', mid: '#9eff4a', high: '#ffcf38', ghost: 'rgba(61,255,158,0.06)' }
+];
+let themeIdx = 0;
+let peakHold = true;
+let mode = 'demo';
+let audioCtx, analyser, dataArray, wakeLock;
+
+const BANDS = 24;
+const SEGMENTS = 16;
+const levels = new Float32Array(BANDS);
+const peaks = new Float32Array(BANDS);
+const peakTimers = new Float32Array(BANDS);
+
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const rect = canvas.getBoundingClientRect();
+  canvas.width = Math.max(1, Math.floor(rect.width * dpr));
+  canvas.height = Math.max(1, Math.floor(rect.height * dpr));
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+window.addEventListener('resize', resize);
+resize();
+
+async function requestWakeLock() {
+  try {
+    if ('wakeLock' in navigator && !wakeLock) {
+      wakeLock = await navigator.wakeLock.request('screen');
+    }
+  } catch (_) {}
+}
+
+async function startMic() {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const src = audioCtx.createMediaStreamSource(stream);
+    analyser = audioCtx.createAnalyser();
+    analyser.fftSize = 128;
+    analyser.smoothingTimeConstant = 0.78;
+    src.connect(analyser);
+    dataArray = new Uint8Array(analyser.frequencyBinCount);
+    mode = 'mic';
+    btnMic.classList.add('active');
+    btnDemo.classList.remove('active');
+    statusEl.textContent = 'MIC LIVE';
+    requestWakeLock();
+  } catch (e) {
+    statusEl.textContent = 'MIC DENIED (DEMO)';
+    setDemo();
+  }
+}
+
+function setDemo() {
+  mode = 'demo';
+  btnDemo.classList.add('active');
+  btnMic.classList.remove('active');
+  statusEl.textContent = 'DEMO';
+  requestWakeLock();
+}
+
+btnMic.addEventListener('click', startMic);
+btnDemo.addEventListener('click', setDemo);
+btnPeak.addEventListener('click', () => {
+  peakHold = !peakHold;
+  btnPeak.classList.toggle('active', peakHold);
+});
+btnTheme.addEventListener('click', () => {
+  themeIdx = (themeIdx + 1) % THEMES.length;
+  btnTheme.textContent = THEMES[themeIdx].name;
+});
+
+function draw(t) {
+  const rect = canvas.getBoundingClientRect();
+  const w = rect.width;
+  const h = rect.height;
+  const theme = THEMES[themeIdx];
+  const gain = parseFloat(gainInput.value) || 1.6;
+
+  ctx.clearRect(0, 0, w, h);
+  ctx.fillStyle = '#05080d';
+  ctx.fillRect(0, 0, w, h);
+
+  const padX = 18;
+  const padY = 20;
+  const gapX = Math.max(4, (w - padX * 2) / BANDS * 0.24);
+  const colW = ((w - padX * 2) - gapX * (BANDS - 1)) / BANDS;
+  const gapY = 4;
+  const segH = ((h - padY * 2) - gapY * (SEGMENTS - 1)) / SEGMENTS;
+
+  if (mode === 'mic' && analyser) {
+    analyser.getByteFrequencyData(dataArray);
+  }
+
+  for (let i = 0; i < BANDS; i++) {
+    let target = 0;
+    if (mode === 'mic' && dataArray) {
+      const idx = Math.min(dataArray.length - 1, Math.floor((i / BANDS) * dataArray.length * 0.85));
+      target = (dataArray[idx] / 255) * gain;
+    } else {
+      const beat = Math.pow(Math.max(0, Math.sin(t * 0.0065)), 3);
+      const wave = 0.5 + 0.5 * Math.sin(t * 0.004 + i * 0.45);
+      const bassBoost = i < 6 ? 0.45 * beat : 0.12;
+      target = Math.min(1, (wave * 0.55 + bassBoost) * (gain * 0.65));
+    }
+
+    levels[i] += (target - levels[i]) * (target > levels[i] ? 0.45 : 0.16);
+    const activeSegs = Math.min(SEGMENTS, Math.round(levels[i] * SEGMENTS));
+
+    if (peakHold) {
+      if (activeSegs >= peaks[i]) {
+        peaks[i] = activeSegs;
+        peakTimers[i] = 18;
+      } else if (peakTimers[i] > 0) {
+        peakTimers[i]--;
+      } else {
+        peaks[i] = Math.max(0, peaks[i] - 0.35);
+      }
+    }
+
+    const x = padX + i * (colW + gapX);
+    for (let s = 0; s < SEGMENTS; s++) {
+      const y = h - padY - (s + 1) * segH - s * gapY;
+      const isLit = s < activeSegs;
+      const isPeak = peakHold && Math.round(peaks[i]) - 1 === s && s > 0;
+
+      if (isLit || isPeak) {
+        let color = theme.low;
+        if (s >= SEGMENTS - 3) color = theme.high;
+        else if (s >= SEGMENTS * 0.62 || (themeIdx === 0 && i >= BANDS * 0.65)) color = theme.mid;
+
+        ctx.save();
+        ctx.shadowColor = color;
+        ctx.shadowBlur = isPeak ? 14 : 9;
+        ctx.fillStyle = color;
+        ctx.fillRect(x, y, colW, segH);
+        ctx.restore();
+      } else {
+        ctx.fillStyle = theme.ghost;
+        ctx.fillRect(x, y, colW, segH);
+      }
+    }
+  }
+
+  // VFD走査線
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.22)';
+  for (let y = 0; y < h; y += 3) {
+    ctx.fillRect(0, y, w, 1);
+  }
+
+  requestAnimationFrame(draw);
+}
+
+setDemo();
+requestAnimationFrame(draw);
+</script>
+</body>
+</html>
